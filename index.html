@@ -1,0 +1,308 @@
+import React, { useState, useCallback } from 'react';
+import { UploadCloud, ChefHat, AlertCircle, Loader2, Image as ImageIcon, X } from 'lucide-react';
+
+/**
+ * Komponen helper untuk ikon loading yang berputar
+ */
+const LoadingSpinner = () => (
+  <Loader2 className="h-5 w-5 animate-spin" />
+);
+
+/**
+ * Komponen utama aplikasi Pencari Resep
+ */
+export default function App() {
+  // State untuk menyimpan file gambar, data base64, dan URL pratinjau
+  const [imageFile, setImageFile] = useState(null);
+  const [imageBase64, setImageBase64] = useState(null);
+  const [previewUrl, setPreviewUrl] = useState(null);
+
+  // State untuk menyimpan resep yang dihasilkan
+  const [recipe, setRecipe] = useState(null);
+  
+  // State untuk status loading dan pesan error
+  const [isLoading, setIsLoading] = useState(false);
+  const [error, setError] = useState(null);
+
+  /**
+   * Menangani perubahan pada input file gambar.
+   * Mengkonversi gambar ke base64 dan membuat URL pratinjau.
+   */
+  const handleImageChange = (event) => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+
+    // Reset state
+    setImageFile(file);
+    setRecipe(null);
+    setError(null);
+
+    // Buat URL pratinjau
+    const preview = URL.createObjectURL(file);
+    setPreviewUrl(preview);
+
+    // Konversi file ke base64
+    const reader = new FileReader();
+    reader.readAsDataURL(file);
+    reader.onload = () => {
+      // Ekstrak data base64 (hapus bagian prefix)
+      const base64Data = reader.result.split(',')[1];
+      setImageBase64(base64Data);
+    };
+    reader.onerror = (err) => {
+      console.error("FileReader error:", err);
+      setError("Gagal membaca file gambar.");
+    };
+  };
+
+  /**
+   * Menghapus gambar yang dipilih dan mereset state terkait.
+   */
+  const clearImage = () => {
+    setImageFile(null);
+    setImageBase64(null);
+    setPreviewUrl(null);
+    setRecipe(null);
+    setError(null);
+    // Reset nilai input file
+    document.getElementById('imageUpload').value = null;
+  };
+
+  /**
+   * Fungsi helper untuk fetch API dengan retry & exponential backoff
+   */
+  const fetchWithBackoff = async (url, options, retries = 3, delay = 1000) => {
+    try {
+      const response = await fetch(url, options);
+      if (!response.ok) {
+        throw new Error(`HTTP error! status: ${response.status}`);
+      }
+      return await response.json();
+    } catch (err) {
+      if (retries > 0) {
+        console.warn(`Retry... ${retries} left. Error: ${err.message}`);
+        await new Promise(res => setTimeout(res, delay));
+        return fetchWithBackoff(url, options, retries - 1, delay * 2);
+      } else {
+        throw err; // Lempar error terakhir setelah retry habis
+      }
+    }
+  };
+
+  /**
+   * Mengirim gambar ke API Gemini untuk mendapatkan resep.
+   */
+  const getRecipe = async () => {
+    if (!imageBase64 || !imageFile) {
+      setError("Silakan pilih gambar terlebih dahulu.");
+      return;
+    }
+
+    setIsLoading(true);
+    setError(null);
+    setRecipe(null);
+
+    // Gunakan model gemini-2.5-flash-preview-09-2025 untuk image understanding
+    const apiKey = ""; // Disediakan oleh environment
+    const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`;
+
+    const promptText = "Analisis gambar makanan atau minuman ini. Identifikasi apa itu, dan berikan resep lengkap untuk membuatnya. Jika itu adalah bahan mentah (misalnya, tomat), berikan resep populer yang menggunakannya.";
+
+    // Schema JSON untuk respons yang terstruktur
+    const responseSchema = {
+      type: "OBJECT",
+      properties: {
+        title: { type: "STRING", description: "Nama resep" },
+        description: { type: "STRING", description: "Deskripsi singkat hidangan" },
+        serving_size: { type: "STRING", description: "Ukuran porsi (mis. 'Untuk 2 porsi')" },
+        ingredients: {
+          type: "ARRAY",
+          items: { type: "STRING" },
+          description: "Daftar bahan-bahan"
+        },
+        instructions: {
+          type: "ARRAY",
+          items: { type: "STRING" },
+          description: "Langkah-langkah cara pembuatan"
+        }
+      },
+      required: ["title", "description", "ingredients", "instructions"]
+    };
+
+    const payload = {
+      contents: [
+        {
+          role: "user",
+          parts: [
+            { text: promptText },
+            {
+              inlineData: {
+                mimeType: imageFile.type, // Tipe MIME dinamis dari file
+                data: imageBase64
+              }
+            }
+          ]
+        }
+      ],
+      generationConfig: {
+        responseMimeType: "application/json",
+        responseSchema: responseSchema,
+      }
+    };
+
+    try {
+      const result = await fetchWithBackoff(apiUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+
+      const text = result.candidates?.[0]?.content?.parts?.[0]?.text;
+      
+      if (text) {
+        const parsedRecipe = JSON.parse(text);
+        setRecipe(parsedRecipe);
+      } else {
+        throw new Error("Respon API tidak valid atau kosong.");
+      }
+
+    } catch (err) {
+      console.error("API error:", err);
+      setError(`Gagal mendapatkan resep: ${err.message}. Ini mungkin masalah jaringan atau API. Silakan coba lagi.`);
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  return (
+    <div className="flex items-center justify-center min-h-screen w-full bg-gradient-to-br from-cyan-50 to-blue-100 p-4 font-sans">
+      <div className="w-full max-w-2xl bg-white rounded-2xl shadow-xl p-6 md:p-8">
+        
+        {/* Header */}
+        <div className="flex items-center justify-center mb-6">
+          <ChefHat className="h-8 w-8 text-blue-600 mr-2" />
+          <h1 className="text-3xl font-bold text-gray-800 text-center">
+            Pencari Resep AI
+          </h1>
+        </div>
+        
+        <p className="text-center text-gray-600 mb-6">
+          Unggah gambar makanan atau minuman, dan biarkan AI menemukan resepnya untuk Anda!
+        </p>
+
+        {/* Image Upload Section */}
+        <div className="mb-6">
+          <label 
+            htmlFor="imageUpload" 
+            className="flex flex-col items-center justify-center w-full h-48 border-2 border-blue-300 border-dashed rounded-lg cursor-pointer bg-blue-50 hover:bg-blue-100 transition-colors"
+          >
+            {previewUrl ? (
+              <div className="relative w-full h-full p-2">
+                <img 
+                  src={previewUrl} 
+                  alt="Pratinjau Unggahan" 
+                  className="w-full h-full object-contain rounded-md"
+                />
+                <button
+                  onClick={(e) => {
+                    e.preventDefault(); // Hentikan propagasi agar tidak memicu label
+                    clearImage();
+                  }}
+                  className="absolute top-2 right-2 bg-black bg-opacity-50 text-white rounded-full p-1.5 hover:bg-opacity-75 transition-all"
+                  aria-label="Hapus gambar"
+                >
+                  <X className="h-5 w-5" />
+                </button>
+              </div>
+            ) : (
+              <div className="flex flex-col items-center justify-center pt-5 pb-6">
+                <UploadCloud className="w-10 h-10 mb-3 text-blue-500" />
+                <p className="mb-2 text-sm text-blue-700">
+                  <span className="font-semibold">Klik untuk mengunggah</span> atau seret
+                </p>
+                <p className="text-xs text-gray-500">PNG, JPG, atau WEBP</p>
+              </div>
+            )}
+            <input 
+              id="imageUpload" 
+              type="file" 
+              className="hidden" 
+              accept="image/png, image/jpeg, image/webp"
+              onChange={handleImageChange}
+            />
+          </label>
+        </div>
+
+        {/* Submit Button */}
+        <button
+          onClick={getRecipe}
+          disabled={!imageBase64 || isLoading}
+          className="w-full flex items-center justify-center gap-2 px-4 py-3 bg-blue-600 text-white text-lg font-semibold rounded-lg shadow-md hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-offset-2 transition-all disabled:bg-gray-400 disabled:cursor-not-allowed"
+        >
+          {isLoading ? (
+            <>
+              <LoadingSpinner />
+              Mencari Resep...
+            </>
+          ) : (
+            "Dapatkan Resep"
+          )}
+        </button>
+
+        {/* Error Display */}
+        {error && (
+          <div className="mt-6 flex items-start p-4 bg-red-50 text-red-700 border border-red-200 rounded-lg">
+            <AlertCircle className="h-5 w-5 mr-3 flex-shrink-0 mt-0.5" />
+            <span>{error}</span>
+          </div>
+        )}
+
+        {/* Recipe Display */}
+        {recipe && (
+          <div className="mt-8 pt-6 border-t border-gray-200 animate-fade-in">
+            <h2 className="text-3xl font-bold text-gray-900 mb-3">{recipe.title}</h2>
+            <p className="text-gray-600 italic mb-2">{recipe.description}</p>
+            {recipe.serving_size && (
+              <p className="text-sm font-medium text-blue-600 mb-6">{recipe.serving_size}</p>
+            )}
+
+            <div className="grid md:grid-cols-3 gap-6">
+              {/* Ingredients */}
+              <div className="md:col-span-1 bg-blue-50 p-4 rounded-lg border border-blue-100">
+                <h3 className="text-xl font-semibold text-gray-800 mb-3">Bahan-bahan</h3>
+                <ul className="list-disc list-inside space-y-1.5 text-gray-700">
+                  {recipe.ingredients.map((item, index) => (
+                    <li key={index}>{item}</li>
+                  ))}
+                </ul>
+              </div>
+
+              {/* Instructions */}
+              <div className="md:col-span-2">
+                <h3 className="text-xl font-semibold text-gray-800 mb-3">Cara Pembuatan</h3>
+                <ol className="list-decimal list-inside space-y-3 text-gray-700">
+                  {recipe.instructions.map((step, index) => (
+                    <li key={index} className="pl-2">{step}</li>
+                  ))}
+                </ol>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// Menambahkan beberapa CSS untuk animasi sederhana
+const style = document.createElement('style');
+style.textContent = `
+  @keyframes fadeIn {
+    from { opacity: 0; transform: translateY(10px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+  .animate-fade-in {
+    animation: fadeIn 0.5s ease-out;
+  }
+`;
+document.head.appendChild(style);
